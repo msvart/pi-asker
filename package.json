@@ -1,6 +1,6 @@
 {
   "name": "pi-asker",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "ask_user_question for pi: tabs, multi-select, previews, a review tab, and a way to flag a question for discussion",
   "keywords": [
     "pi-package"

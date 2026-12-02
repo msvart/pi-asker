@@ -102,6 +102,7 @@ const DESCRIPTION = `Ask the user one or more structured questions during execut
 Each question is a tab; the user can move freely between them and reviews all answers on a final Submit tab, where they can also add a note for you.
 
 Usage notes:
+- The dialog must stand on its own: the user may not see anything you wrote before the call. Put the context needed to answer into the question and the option descriptions, e.g. which file, finding or trade-off it is about.
 - Every question gets two rows appended automatically: a free-text row ("Type something.") and a "Discuss this question" row. Do NOT author "Other", "Type something" or "Discuss" options yourself.
 - A question the user flags for discussion is NOT answered. The result says so, with what they are unsure about; discuss it with them before acting on it.
 - The user may submit with questions unanswered or press Esc to decline the whole questionnaire.
@@ -121,6 +122,7 @@ Previews are shown as preformatted monospace text next to the option list (below
 const PROMPT_SNIPPET = "Ask the user structured multiple-choice questions when requirements are ambiguous";
 
 const PROMPT_GUIDELINES = [
+  "Make every ask_user_question self-contained: the user may not see text written before the call, so state in the question and option descriptions what it is about and what each choice means.",
   "Use ask_user_question whenever the user's request is underspecified and you cannot proceed without concrete decisions. Batch the related clarifying questions of one decision point into one call.",
   "Give every question at least 2 distinct options, each with a short label and a description of what it means or its trade-offs. A free-text row and a discuss row are appended automatically; never author 'Other', 'Type something' or 'Discuss' options.",
   "Set multiSelect: true when several answers can apply. Use options[].preview for concrete artifacts to compare (mockups, code, configs) on single-select questions. Put a recommended option first and append '(Recommended)' to its label.",
@@ -646,55 +648,67 @@ class Dialog implements Component, Focusable {
 
 type DialogUI = Pick<ExtensionContext["ui"], "select" | "input">;
 
+const DONE_ROW = "Done";
+const CHAT_ROW = "Answer in the chat instead";
+const CHAT_NOTE = "they will give their own answer in the chat";
+
 /**
- * RPC hosts (such as Paseo) cannot render `ui.custom()`, but render `select` and `input`
- * natively. Walk the questions one dialog at a time. The option lines, the trailing
- * "Type something." row and the follow-up input match what Paseo's built-in
- * ask_user_question adapter answers, so Paseo shows its own question form instead.
+ * RPC hosts cannot render `ui.custom()`, but render `select` and `input` natively. Walk the
+ * questions one `select` at a time; a multi-select question repeats its `select` with
+ * checkboxes until the user picks "Done". The option lines, the "Type something." row right
+ * after them and the follow-up input match what Paseo's built-in ask_user_question adapter
+ * answers, so Paseo shows its own question form instead. Some hosts (pi-acp) refuse every
+ * `input`: once one is refused, "Type something." becomes a row that defers the answer to the chat.
  */
 async function askViaDialogs(ui: DialogUI, questions: Question[], signal?: AbortSignal): Promise<Details> {
   const answers: Answer[] = [];
+  let canType = true;
   for (const q of questions) {
-    const lines = q.options.map((o, i) => `${i + 1}. ${o.label} — ${o.description}`);
     const title = `[${q.header}] ${q.question}`;
-    let values: string[] | undefined;
-    if (q.multiSelect) {
-      const reply = await ui.input(
-        `${title}\n\n${lines.join("\n")}\n\nEnter the numbers of all that apply, comma-separated (e.g. "1,3"), or type your own answer.`,
-        "1,3",
-        { signal },
-      );
+    const box = (checked: boolean) => (q.multiSelect ? (checked ? "[✔] " : "[ ] ") : "");
+    const chosen = new Set<number>();
+    let typed = "";
+    let result: Pick<Answer, "values" | "discuss"> | undefined;
+    while (!result) {
+      const lines = q.options.map((o, i) => `${box(chosen.has(i))}${i + 1}. ${o.label} — ${o.description}`);
+      const other = canType
+        ? `${box(typed !== "")}${q.options.length + 1}. ${typed || "Type something."}`
+        : `${q.options.length + 1}. ${CHAT_ROW}`;
+      const reply = await ui.select(title, [...lines, other, ...(q.multiSelect ? [DONE_ROW] : [])], { signal });
       if (reply === undefined) return { answers, cancelled: true };
-      const text = reply.trim();
-      const indices = /^\d+(\s*,\s*\d+)*$/.test(text) ? text.split(",").map((n) => Number(n) - 1) : [];
-      values = indices.length
-        ? q.options.filter((_, i) => indices.includes(i)).map((o) => o.label)
-        : text
-          ? [text]
-          : [];
-    } else {
-      const other = `${q.options.length + 1}. Type something.`;
-      while (!values) {
-        const chosen = await ui.select(title, [...lines, other], { signal });
-        if (chosen === undefined) return { answers, cancelled: true };
-        const index = lines.indexOf(chosen);
-        if (index >= 0) {
-          values = [q.options[index].label];
-        } else if (chosen === other) {
-          // Cancelling or leaving the free-text input empty goes back to the options.
-          const typed = (await ui.input(`${title}\n\nType your answer:`, "", { signal }))?.trim();
-          if (typed) values = [typed];
-        } else if (chosen.trim()) {
-          // Some hosts let the user type a reply instead of picking a line.
-          values = [chosen.trim()];
+      const index = lines.indexOf(reply);
+      if (index >= 0) {
+        if (!q.multiSelect) result = { values: [q.options[index].label] };
+        else if (!chosen.delete(index)) chosen.add(index);
+      } else if (reply === other) {
+        if (!canType) {
+          result = { values: [], discuss: CHAT_NOTE };
+        } else if (typed) {
+          typed = "";
+        } else {
+          // Cancelling or leaving the input empty goes back to the options.
+          const text = await ui.input(`${title}\n\nType your answer:`, "", { signal });
+          if (text === undefined) canType = false;
+          else if (!q.multiSelect && text.trim()) result = { values: [text.trim()] };
+          else typed = text.trim();
         }
+      } else if (reply === DONE_ROW) {
+        const values = q.options.filter((_, i) => chosen.has(i)).map((o) => o.label);
+        result = { values: typed ? [...values, typed] : values };
+      } else if (reply.trim()) {
+        // Some hosts answer with typed text instead of a row; Paseo answers a multi-select
+        // question with the option numbers, e.g. "1,3".
+        const text = reply.trim();
+        const numbers = q.multiSelect && /^\d+(\s*,\s*\d+)*$/.test(text) ? text.split(",").map((n) => Number(n) - 1) : [];
+        const values = q.options.filter((_, i) => numbers.includes(i)).map((o) => o.label);
+        result = { values: values.length ? values : [text] };
       }
     }
-    const option = q.multiSelect ? undefined : q.options.find((o) => o.label === values[0]);
+    const option = q.multiSelect ? undefined : q.options.find((o) => o.label === result.values[0]);
     answers.push({
       header: q.header,
       question: q.question,
-      values,
+      ...result,
       ...(option?.preview ? { preview: option.preview } : {}),
     });
   }
